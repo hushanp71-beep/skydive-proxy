@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -15,6 +16,8 @@ GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent"
 )
+
+HTTP_SESSION = requests.Session()
 
 
 class VisionRequest(BaseModel):
@@ -121,21 +124,30 @@ def _run_gemini_vision(req: VisionRequest):
                 ]
             }
         ],
-        "generationConfig": {
-            "temperature": 0.1,
-            "response_mime_type": "application/json",
-        },
+        "generationConfig": {"response_mime_type": "application/json"},
     }
 
-    try:
-        resp = requests.post(
-            f"{GEMINI_URL}?key={GEMINI_API_KEY}",
-            json=payload,
-            timeout=45,
-        )
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"Gemini request failed: {e}")
+    resp = None
+    for wait in (0.8, 1.6, 0.0):
+        try:
+            resp = HTTP_SESSION.post(
+                f"{GEMINI_URL}?key={GEMINI_API_KEY}",
+                json=payload,
+                timeout=40,
+            )
+            if resp.status_code in (429, 502, 503, 504) and wait > 0:
+                print(f"[VISION] Gemini {resp.status_code}, retrying in {wait}s...", flush=True)
+                time.sleep(wait)
+                continue
+            break
+        except requests.RequestException as e:
+            if wait > 0:
+                time.sleep(wait)
+                continue
+            raise HTTPException(status_code=502, detail=f"Gemini request failed: {e}")
 
+    if resp is None:
+        raise HTTPException(status_code=502, detail="No response from Gemini")
     if resp.status_code != 200:
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
