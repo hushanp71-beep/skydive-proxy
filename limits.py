@@ -115,7 +115,6 @@ def _limit_error(code: str, msg: str, tier: str, reset_at: str = "12:00 AM IST")
 
 def consume_quota_sync(db, uid: str, action: str, task_step: int = 1) -> dict:
     """Atomically check and increment Firestore quota. Call via asyncio.to_thread()."""
-    # Coarse flood guard so rapid spam doesn't trigger extra Firestore transactions
     if not user_burst_limiter.allow(f"burst:{uid}:{action}", max_hits=12, window_sec=60.0):
         raise HTTPException(
             status_code=429,
@@ -138,7 +137,6 @@ def consume_quota_sync(db, uid: str, action: str, task_step: int = 1) -> dict:
 
     @firestore.transactional
     def _tx(transaction):
-        # Firestore transactions require all reads before writes
         sub_snap = sub_ref.get(transaction=transaction)
         usage_snap = usage_ref.get(transaction=transaction)
 
