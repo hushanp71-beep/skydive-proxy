@@ -1,23 +1,28 @@
+import asyncio
 import collections
 import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import secrets
 import threading
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import firebase_admin
 from firebase_admin import auth as fb_auth, credentials, firestore
+import httpx
 from pydantic import BaseModel
-import requests
 
-app = FastAPI(title="Skydive Vision & Planner Proxy (Secured)")
+from limits import consume_quota_sync, ip_limiter
 
+ENABLE_DOCS = os.environ.get("ENABLE_DOCS", "false").strip().lower() == "true"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_URL = (
@@ -25,16 +30,15 @@ GEMINI_URL = (
     f"{GEMINI_MODEL}:generateContent"
 )
 
-MAX_PLAN_PER_DAY = int(os.environ.get("MAX_PLAN_PER_DAY", "200"))
-MAX_VISION_PER_DAY = int(os.environ.get("MAX_VISION_PER_DAY", "150"))
+MAX_PLAN_CONCURRENCY = int(os.environ.get("MAX_PLAN_CONCURRENCY", "8"))
 MAX_VISION_CONCURRENCY = int(os.environ.get("MAX_VISION_CONCURRENCY", "6"))
+MAX_BODY_BYTES = 3_500_000
 MAX_COMMAND_CHARS = 600
 MAX_PROMPT_CHARS = 10000
 MAX_IMAGE_B64_CHARS = 2_500_000  # ~1.8 MB JPEG cap
+ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 PAIR_TTL_SECONDS = 180  # 3 minutes
 
-_GEMINI_SEMAPHORE = threading.BoundedSemaphore(MAX_VISION_CONCURRENCY)
-_THREAD_LOCAL = threading.local()
 _BEARER = HTTPBearer(auto_error=False)
 
 _db = None
@@ -59,24 +63,56 @@ def _init_firebase():
         _firebase_ready = True
         print("[AUTH] Firebase Admin SDK ready.", flush=True)
     except Exception as e:
-        _firebase_error = str(e)
-        print(f"[AUTH] Firebase init failed: {e}", flush=True)
+        _firebase_error = type(e).__name__
+        print(f"[AUTH] Firebase init failed: {type(e).__name__}", flush=True)
 
 
 _init_firebase()
 
 
-def _get_http() -> requests.Session:
-    """Thread-local requests.Session so concurrent FastAPI threads never hang or collide."""
-    sess = getattr(_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        _THREAD_LOCAL.session = sess
-    return sess
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.http = httpx.AsyncClient(
+        timeout=httpx.Timeout(40.0, connect=8.0),
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
+    app.state.plan_sem = asyncio.Semaphore(MAX_PLAN_CONCURRENCY)
+    app.state.vision_sem = asyncio.Semaphore(MAX_VISION_CONCURRENCY)
+    try:
+        yield
+    finally:
+        await app.state.http.aclose()
+
+
+app = FastAPI(
+    title="Skydive Vision & Planner Proxy (Secured)",
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+    lifespan=lifespan,
+)
+
+
+@app.middleware("http")
+async def limit_body_size(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request size bahut bada hai."},
+                )
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Invalid Content-Length header."},
+            )
+    return await call_next(request)
 
 
 class _SlidingRateLimiter:
-    """Bounded in-memory sliding-window limiter (safe from random-IP memory exhaustion)."""
+    """Bounded in-memory sliding-window limiter for pairing endpoints."""
 
     def __init__(self, max_hits: int, window_sec: float, max_keys: int = 2500):
         self.max_hits = max_hits
@@ -116,11 +152,6 @@ _LIMIT_PAIR_CLAIM_IP = _SlidingRateLimiter(5, 300)
 _LIMIT_PAIR_CLAIM_UID = _SlidingRateLimiter(8, 600)
 _LIMIT_PAIR_POLL = _SlidingRateLimiter(45, 300)
 
-_LIMIT_PLAN_MIN = _SlidingRateLimiter(20, 60)
-_LIMIT_PLAN_DAY = _SlidingRateLimiter(MAX_PLAN_PER_DAY, 86400)
-_LIMIT_VISION_MIN = _SlidingRateLimiter(15, 60)
-_LIMIT_VISION_DAY = _SlidingRateLimiter(MAX_VISION_PER_DAY, 86400)
-
 
 def _client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for", "")
@@ -158,6 +189,8 @@ def require_firebase_user(
         if not uid:
             raise HTTPException(status_code=401, detail="Invalid token payload.")
         return uid
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(
             status_code=401,
@@ -215,15 +248,6 @@ def root():
     return {
         "ok": True,
         "service": "Skydive Vision & Planner Proxy (Secured)",
-        "endpoints": [
-            "/health",
-            "/pair/register",
-            "/pair/claim",
-            "/pair/poll",
-            "/plan",
-            "/vision-step",
-            "/analyze",
-        ],
     }
 
 
@@ -441,51 +465,100 @@ def _parse_json_safe(raw_text: str, fallback: Dict[str, Any]) -> Dict[str, Any]:
     return fallback
 
 
-def _call_gemini(
-    payload: Dict[str, Any], timeout: int = 35, retry_waits=(0.8, 1.6, 0.0)
+async def _call_gemini(
+    http_client: httpx.AsyncClient,
+    payload: Dict[str, Any],
+    timeout: float = 35.0,
+    retry_waits=(0.8, 1.6, 0.0),
 ) -> Dict[str, Any]:
     if not GEMINI_API_KEY:
         raise HTTPException(
             status_code=503, detail="Server GEMINI_API_KEY not configured"
         )
 
-    acquired = _GEMINI_SEMAPHORE.acquire(timeout=10)
-    if not acquired:
-        raise HTTPException(
-            status_code=503, detail="Server abhi busy hai, 2 second baad try karo."
-        )
-
-    try:
-        sess = _get_http()
-        resp = None
-        for wait in retry_waits:
-            try:
-                resp = sess.post(
-                    f"{GEMINI_URL}?key={GEMINI_API_KEY}",
-                    json=payload,
-                    timeout=timeout,
-                )
-                if resp.status_code in (429, 502, 503, 504) and wait > 0:
-                    time.sleep(wait)
-                    continue
-                break
-            except requests.RequestException as e:
-                if wait > 0:
-                    time.sleep(wait)
-                    continue
-                raise HTTPException(
-                    status_code=502, detail=f"Gemini request failed: {e}"
-                )
-
-        if resp is None:
-            raise HTTPException(status_code=502, detail="No response from Gemini")
-        if resp.status_code != 200:
-            raise HTTPException(
-                status_code=resp.status_code, detail="Upstream AI error"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
+    resp = None
+    for wait in retry_waits:
+        try:
+            resp = await http_client.post(
+                GEMINI_URL,
+                headers=headers,
+                json=payload,
+                timeout=timeout,
             )
+            if resp.status_code in (429, 502, 503, 504) and wait > 0:
+                delay = wait + random.uniform(0.0, 0.35)
+                print(
+                    f"[GEMINI] status={resp.status_code}, retry in {delay:.2f}s",
+                    flush=True,
+                )
+                await asyncio.sleep(delay)
+                continue
+            break
+        except httpx.RequestError as e:
+            if wait > 0:
+                delay = wait + random.uniform(0.0, 0.35)
+                print(
+                    f"[GEMINI] network={type(e).__name__}, retry in {delay:.2f}s",
+                    flush=True,
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": "upstream_network_error",
+                    "message": "AI service se connect nahi ho paya.",
+                },
+            )
+
+    if resp is None:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "no_upstream_response",
+                "message": "AI service se response nahi mila.",
+            },
+        )
+    if resp.status_code == 429:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "upstream_rate_limit",
+                "message": "AI service abhi busy hai, thodi der baad try karo.",
+            },
+        )
+    if resp.status_code in (503, 504):
+        print(f"[GEMINI] upstream status={resp.status_code}", flush=True)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "upstream_unavailable",
+                "message": "AI service abhi busy hai, thodi der baad try karo.",
+            },
+        )
+    if resp.status_code != 200:
+        print(f"[GEMINI] error status={resp.status_code}", flush=True)
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "upstream_error",
+                "message": "Upstream AI error",
+            },
+        )
+    try:
         return resp.json()
-    finally:
-        _GEMINI_SEMAPHORE.release()
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "invalid_upstream_json",
+                "message": "AI service se invalid response aaya.",
+            },
+        )
 
 
 def _extract_text(data: Dict[str, Any]) -> tuple[str, Optional[str]]:
@@ -564,23 +637,54 @@ Rules:
 
 
 @app.post("/plan")
-def plan(req: PlanRequest, uid: str = Depends(require_firebase_user)):
+async def plan(
+    req: PlanRequest,
+    request: Request,
+    uid: str = Depends(require_firebase_user),
+):
+    if not ip_limiter.allow(f"ip:plan:{_client_ip(request)}", max_hits=40, window_sec=60.0):
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "ip_rate_limited",
+                "message": "Bahut zyada requests aa rahi hain.",
+            },
+        )
+    if not req.command.strip():
+        raise HTTPException(status_code=400, detail="Command khali hai.")
     if len(req.command) > MAX_COMMAND_CHARS:
         raise HTTPException(status_code=413, detail="Command bahut lamba hai.")
-    if not _LIMIT_PLAN_MIN.allow(uid) or not _LIMIT_PLAN_DAY.allow(uid):
+
+    try:
+        await asyncio.wait_for(request.app.state.plan_sem.acquire(), timeout=1.5)
+    except asyncio.TimeoutError:
         raise HTTPException(
-            status_code=429, detail="Aaj ki /plan rate limit poori ho gayi hai."
+            status_code=503,
+            detail={
+                "error": "server_busy",
+                "message": "Server abhi busy hai, 2 second baad try karo.",
+            },
         )
 
-    print(
-        f"[PLAN] uid={uid} win={req.activeWindowTitle!r} tone={req.tone}",
-        flush=True,
-    )
-    payload = {
-        "contents": [{"parts": [{"text": _build_plan_prompt(req)}]}],
-        "generationConfig": {"response_mime_type": "application/json"},
-    }
-    data = _call_gemini(payload, timeout=20, retry_waits=(0.6, 1.2, 0.0))
+    try:
+        quota = await asyncio.to_thread(consume_quota_sync, _db, uid, "plan", 1)
+        print(
+            f"[PLAN] uid={uid[:6]} tier={quota['tier']} cmd_len={len(req.command)} tone={req.tone}",
+            flush=True,
+        )
+        payload = {
+            "contents": [{"parts": [{"text": _build_plan_prompt(req)}]}],
+            "generationConfig": {"response_mime_type": "application/json"},
+        }
+        data = await _call_gemini(
+            request.app.state.http,
+            payload,
+            timeout=20.0,
+            retry_waits=(0.6, 1.2, 0.0),
+        )
+    finally:
+        request.app.state.plan_sem.release()
+
     raw_text, block_reason = _extract_text(data)
     if block_reason:
         return {
@@ -590,6 +694,8 @@ def plan(req: PlanRequest, uid: str = Depends(require_firebase_user)):
             "confirm_reason": "",
             "vision_goal": "",
             "steps": [],
+            "tier": quota["tier"],
+            "quota": quota["remaining"],
         }
 
     fallback = {
@@ -612,6 +718,8 @@ def plan(req: PlanRequest, uid: str = Depends(require_firebase_user)):
         "vision_goal", req.command if result["mode"] == "vision" else ""
     )
     result.setdefault("reply", "Ho gaya.")
+    result["tier"] = quota["tier"]
+    result["quota"] = quota["remaining"]
     return result
 
 
@@ -655,7 +763,17 @@ def _build_vision_prompt(req: VisionRequest) -> str:
     return f"{final_prompt}\n\n" + "\n".join(extra_lines)
 
 
-def _run_gemini_vision(req: VisionRequest, uid: str):
+async def _run_gemini_vision(req: VisionRequest, request: Request, uid: str):
+    if not ip_limiter.allow(
+        f"ip:vision:{_client_ip(request)}", max_hits=40, window_sec=60.0
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "ip_rate_limited",
+                "message": "Bahut zyada requests aa rahi hain.",
+            },
+        )
     if (
         len(req.prompt) > MAX_PROMPT_CHARS
         or len(req.imageBase64) > MAX_IMAGE_B64_CHARS
@@ -663,45 +781,74 @@ def _run_gemini_vision(req: VisionRequest, uid: str):
         raise HTTPException(
             status_code=413, detail="Screenshot/prompt size limit exceeded."
         )
-    if req.mimeType not in ("image/jpeg", "image/png", "image/webp"):
+    mime = (req.mimeType or "image/jpeg").strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in ALLOWED_MIME_TYPES:
         raise HTTPException(
             status_code=400, detail="Unsupported image mimeType."
         )
-    if not _LIMIT_VISION_MIN.allow(uid) or not _LIMIT_VISION_DAY.allow(uid):
+
+    try:
+        step_num = max(1, int(req.stepNumber or 1))
+    except (TypeError, ValueError):
+        step_num = 1
+
+    try:
+        await asyncio.wait_for(request.app.state.vision_sem.acquire(), timeout=1.5)
+    except asyncio.TimeoutError:
         raise HTTPException(
-            status_code=429,
-            detail="Vision rate limit hit, thodi der baad try karo.",
+            status_code=503,
+            detail={
+                "error": "server_busy",
+                "message": "Server abhi busy hai, 5 second baad try karo.",
+            },
         )
 
-    print(
-        f"[VISION] uid={uid} step={req.stepNumber} win={req.activeWindowTitle!r} guide={req.isGuideMode}",
-        flush=True,
-    )
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": _build_vision_prompt(req)},
-                    {
-                        "inline_data": {
-                            "mime_type": req.mimeType,
-                            "data": req.imageBase64,
-                        }
-                    },
-                ]
-            }
-        ],
-        "generationConfig": {"response_mime_type": "application/json"},
-    }
-    data = _call_gemini(payload, timeout=40, retry_waits=(0.8, 1.6, 0.0))
+    try:
+        quota = await asyncio.to_thread(
+            consume_quota_sync, _db, uid, "vision", step_num
+        )
+        print(
+            f"[VISION] uid={uid[:6]} tier={quota['tier']} step={step_num} "
+            f"b64_len={len(req.imageBase64)} guide={req.isGuideMode}",
+            flush=True,
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": _build_vision_prompt(req)},
+                        {
+                            "inline_data": {
+                                "mime_type": mime,
+                                "data": req.imageBase64,
+                            }
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": {"response_mime_type": "application/json"},
+        }
+        data = await _call_gemini(
+            request.app.state.http,
+            payload,
+            timeout=40.0,
+            retry_waits=(0.8, 1.6, 0.0),
+        )
+    finally:
+        request.app.state.vision_sem.release()
+
     raw_text, block_reason = _extract_text(data)
     if block_reason:
         return {
             "action": "answer",
             "answer": f"Screen result safety check ne rok diya ({block_reason}).",
             "reason": block_reason,
+            "tier": quota["tier"],
+            "quota": quota["remaining"],
         }
-    return _parse_json_safe(
+    result = _parse_json_safe(
         raw_text,
         {
             "action": "answer",
@@ -709,13 +856,24 @@ def _run_gemini_vision(req: VisionRequest, uid: str):
             "reason": "Text response",
         },
     )
+    result["tier"] = quota["tier"]
+    result["quota"] = quota["remaining"]
+    return result
 
 
 @app.post("/vision-step")
-def vision_step(req: VisionRequest, uid: str = Depends(require_firebase_user)):
-    return _run_gemini_vision(req, uid)
+async def vision_step(
+    req: VisionRequest,
+    request: Request,
+    uid: str = Depends(require_firebase_user),
+):
+    return await _run_gemini_vision(req, request, uid)
 
 
 @app.post("/analyze")
-def analyze(req: VisionRequest, uid: str = Depends(require_firebase_user)):
-    return _run_gemini_vision(req, uid)
+async def analyze(
+    req: VisionRequest,
+    request: Request,
+    uid: str = Depends(require_firebase_user),
+):
+    return await _run_gemini_vision(req, request, uid)
